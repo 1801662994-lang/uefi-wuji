@@ -1,0 +1,94 @@
+name: Build Wuji UEFI FD
+
+# Builds SILICIUM_UEFI.fd for the Lenovo Legion Y700 Gen5 (Wuji, TB324ZC).
+# The stock Qualcomm DXE binaries are NOT in this repository: they are pulled at
+# run time from the private artifacts repository through ARTIFACTS_TOKEN.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: "DEBUG or RELEASE"
+        required: false
+        default: DEBUG
+      release_tag:
+        description: "Optional tag: publish SILICIUM_UEFI.fd to the private artifacts release"
+        required: false
+        default: "wuji-uefi-v1"
+
+env:
+  PRIV_REPO: "1801662994-lang/UniXNU-wuji-artifacts"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 1
+
+      - name: Inject private Wuji DXE binaries
+        env:
+          GH_TOKEN: ${{ secrets.ARTIFACTS_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "${GH_TOKEN}" || { echo "::error::ARTIFACTS_TOKEN missing"; exit 1; }
+          git config -f .gitmodules --remove-section submodule.Binaries || true
+          git rm -q --cached Binaries || true
+          rm -rf Binaries
+          mkdir -p Binaries
+          gh api "repos/${PRIV_REPO}/contents/uefi-binaries/wuji-binaries.zip" \
+            -H "Accept: application/vnd.github.raw" > /tmp/wuji-binaries.zip
+          unzip -q /tmp/wuji-binaries.zip -d Binaries/wuji
+          echo "--- injected ---"
+          find Binaries -type f | sort
+
+      - name: Install build dependencies
+        env:
+          CI_BUILD: "false"
+        run: bash ./setup_env.sh -p apt
+
+      - name: Build UEFI FD
+        run: |
+          set -o pipefail
+          ./build_uefi.py -d wuji -r "${{ inputs.build_mode }}" -m 0 2>&1 | tee /tmp/build.log | tail -n 120
+
+      - name: Collect FD
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          found=0
+          while IFS= read -r f; do
+            cp "$f" "out/$(basename "$f")"
+            found=1
+          done < <(find Build -name 'SILICIUM_UEFI.fd*' -o -name 'Mu-*' 2>/dev/null | sort -u)
+          ls -l out || true
+          [ "$found" = "1" ] || { echo "::error::no FD produced"; tail -n 100 /tmp/build.log; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wuji-uefi-fd-${{ inputs.build_mode }}
+          path: out/*
+          if-no-files-found: warn
+
+      - name: Publish FD to private release
+        if: inputs.release_tag != '' && success()
+        env:
+          GH_TOKEN: ${{ secrets.ARTIFACTS_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          vis=$(gh api "repos/${PRIV_REPO}" --jq .private)
+          [ "$vis" = "true" ] || { echo "::error::artifacts repo is not private"; exit 1; }
+          (cd out && shasum -a 256 * > SHA256SUMS && cat SHA256SUMS)
+          zip -q -j "wuji-uefi-fd-${TAG}.zip" out/*
+          if gh release view "$TAG" --repo "$PRIV_REPO" > /dev/null 2>&1; then
+            gh release upload "$TAG" "wuji-uefi-fd-${TAG}.zip" --repo "$PRIV_REPO" --clobber
+          else
+            gh release create "$TAG" "wuji-uefi-fd-${TAG}.zip" --repo "$PRIV_REPO" \
+              --title "Wuji UEFI FD ($TAG)" --notes "Built from ${GITHUB_REPOSITORY}@${GITHUB_SHA}"
+          fi
