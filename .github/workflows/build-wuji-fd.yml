@@ -41,6 +41,26 @@ jobs:
           echo "--- Binaries ---"
           find Binaries -type f | sort
 
+      - name: Check out UniXNU core (UniXNUPkg + DarwinBootPkg)
+        run: |
+          set -euo pipefail
+          git init ../UniXNU
+          git -C ../UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C ../UniXNU fetch --depth=1 origin "0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff"
+          git -C ../UniXNU checkout --detach FETCH_HEAD
+          git -C ../UniXNU submodule update --init --depth=1 || true
+          ls ../UniXNU/package ../UniXNU/drivers 2>/dev/null || true
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Platforms/Lenovo/wujiPkg/DeviceBuild.py")
+          src = p.read_text()
+          extra = '        "../UniXNU/package",\n        "../UniXNU/drivers/DarwinBoot",\n'
+          if "../UniXNU/package" not in src:
+              src = src.replace('    PackagesPath = (\n', '    PackagesPath = (\n' + extra, 1)
+              p.write_text(src)
+          print([l for l in src.splitlines() if "UniXNU/" in l])
+          PY
+
       - name: Refresh apt indexes
         run: sudo apt-get update -y
 
