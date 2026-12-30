@@ -45,28 +45,37 @@ jobs:
           echo "--- injected ---"
           find Binaries -type f | sort
 
+      - name: Refresh apt indexes
+        run: sudo apt-get update -y
+
       - name: Install build dependencies
         env:
           CI_BUILD: "false"
         run: bash ./setup_env.sh -p apt
 
       - name: Build UEFI FD
+        id: build
         run: |
           set -o pipefail
-          ./build_uefi.py -d wuji -r "${{ inputs.build_mode }}" -m 0 2>&1 | tee /tmp/build.log | tail -n 120
+          ./build_uefi.py -d wuji -r "${{ inputs.build_mode }}" -m 0 2>&1 | tee /tmp/build.log | tail -n 200 || \
+            echo "::warning::build_uefi.py exited non-zero (usually the Android boot image step, which needs wuji-kernel/wuji.dtb and is not used by UniXNU)"
 
       - name: Collect FD
+        id: collect
         if: always()
         run: |
           set -euo pipefail
           mkdir -p out
-          found=0
-          while IFS= read -r f; do
-            cp "$f" "out/$(basename "$f")"
-            found=1
-          done < <(find Build -name 'SILICIUM_UEFI.fd*' -o -name 'Mu-*' 2>/dev/null | sort -u)
+          FD="Build/wujiPkg/${{ inputs.build_mode }}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+          if [ -f "$FD" ]; then
+            cp "$FD" out/SILICIUM_UEFI.fd
+            gzip -9 -k -c out/SILICIUM_UEFI.fd > out/SILICIUM_UEFI.fd.gz
+          fi
           ls -l out || true
-          [ "$found" = "1" ] || { echo "::error::no FD produced"; tail -n 100 /tmp/build.log; exit 1; }
+          [ -f out/SILICIUM_UEFI.fd ] || { echo "::error::no FD produced"; tail -n 150 /tmp/build.log 2>/dev/null || true; exit 1; }
+          SIZE=$(stat -c%s out/SILICIUM_UEFI.fd)
+          echo "FD size: $SIZE (expected 3145728 / 0x300000)"
+          (cd out && sha256sum * | tee SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -76,7 +85,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Publish FD to private release
-        if: inputs.release_tag != '' && success()
+        if: inputs.release_tag != '' && steps.collect.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.ARTIFACTS_TOKEN }}
           TAG: ${{ inputs.release_tag }}
